@@ -1,0 +1,101 @@
+targetScope = 'subscription'
+
+// Force re-deployment after resource group deletion
+@minLength(1)
+@maxLength(64)
+@description('Name of the environment (e.g., dev, prod)')
+param environmentName string
+
+@minLength(1)
+@description('Primary location for all resources')
+param location string
+
+@description('AI Agent endpoint (auto-discovered by preprovision hook)')
+param aiAgentEndpoint string = ''
+
+@description('AI Agent ID (configured via azd env set AI_AGENT_ID)')
+param aiAgentId string = ''
+
+@description('Entra ID Client ID (set by azd hook)')
+param entraSpaClientId string = ''
+
+@description('Entra ID Tenant ID (set by azd hook or auto-detected)')
+param entraTenantId string = tenant().tenantId
+
+@description('Container image for web service (set by postprovision hook)')
+param webImageName string = 'mcr.microsoft.com/k8se/quickstart:latest'  // Placeholder during initial provision
+
+@description('Default tags applied by Azure Policy (optional)')
+param defaultTags object = {}
+
+var abbrs = loadJsonContent('./abbreviations.json')
+var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+var appTags = {
+  'azd-env-name': environmentName
+  'app-name': 'ai-foundry-agent'
+}
+
+var tags = union(defaultTags, appTags)
+
+resource rg 'Microsoft.Resources/resourceGroups@2021-04-01' = {
+  name: '${abbrs.resourcesResourceGroups}${environmentName}'
+  location: location
+  tags: tags
+}
+
+// Deploy infrastructure (ACR + Container Apps Environment)
+module infrastructure 'main-infrastructure.bicep' = {
+  name: 'infrastructure'
+  scope: rg
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+  }
+}
+
+// Deploy application (Container Apps + RBAC)
+module app 'main-app.bicep' = {
+  name: 'app'
+  scope: rg
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+    containerAppsEnvironmentId: infrastructure.outputs.containerAppsEnvironmentId
+    containerRegistryName: infrastructure.outputs.containerRegistryName
+    aiAgentEndpoint: aiAgentEndpoint
+    aiAgentId: aiAgentId
+    entraSpaClientId: entraSpaClientId
+    entraTenantId: entraTenantId
+    webImageName: webImageName
+    cosmosEndpoint: infrastructure.outputs.cosmosEndpoint
+    cosmosDatabaseName: infrastructure.outputs.cosmosDatabaseName
+    cosmosContainerName: infrastructure.outputs.cosmosContainerName
+    cosmosAccountName: infrastructure.outputs.cosmosAccountName
+  }
+}
+
+module cosmosRbac './core/data/cosmos-role-assignment.bicep' = {
+  name: 'cosmos-rbac'
+  scope: rg
+  params: {
+    accountName: infrastructure.outputs.cosmosAccountName
+    principalId: app.outputs.webIdentityPrincipalId
+  }
+}
+
+// Note: Role assignment to AI Foundry resource is done via Azure CLI in postprovision.ps1
+// This avoids azd tracking the external resource group and deleting it on 'azd down'
+
+output AZURE_CONTAINER_REGISTRY_ENDPOINT string = infrastructure.outputs.containerRegistryLoginServer
+output AZURE_CONTAINER_REGISTRY_NAME string = infrastructure.outputs.containerRegistryName
+output AZURE_CONTAINER_APPS_ENVIRONMENT_ID string = infrastructure.outputs.containerAppsEnvironmentId
+output AZURE_RESOURCE_GROUP_NAME string = rg.name
+output AZURE_CONTAINER_APP_NAME string = app.outputs.webAppName
+output WEB_ENDPOINT string = app.outputs.webEndpoint
+output WEB_IDENTITY_PRINCIPAL_ID string = app.outputs.webIdentityPrincipalId
+output COSMOS_ACCOUNT_NAME string = infrastructure.outputs.cosmosAccountName
+output COSMOS_ENDPOINT string = infrastructure.outputs.cosmosEndpoint
+output COSMOS_DATABASE_NAME string = infrastructure.outputs.cosmosDatabaseName
+output COSMOS_CONVERSATIONS_CONTAINER string = infrastructure.outputs.cosmosContainerName
